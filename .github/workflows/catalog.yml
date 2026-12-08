@@ -1,0 +1,100 @@
+name: Verify and maintain KittyTune catalog
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '23 7 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: kittytune-catalog-${{ github.workflow }}
+  cancel-in-progress: false
+jobs:
+  verify-updater:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install DMG inspection tool
+        if: ${{ github.repository == 'ilgiova237/homebrew-kittytune' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y 7zip
+      - name: Test write guards and a real release refresh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python tools/test_sync_catalog.py --integration scoop --assets-dir "$RUNNER_TEMP/assets" --report "$RUNNER_TEMP/update-report.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: verified-update-report
+          path: ${{ runner.temp }}/update-report.json
+          if-no-files-found: ignore
+  maintain:
+    if: github.event_name != 'push' && github.repository == 'ilgiova237/scoop-kittytune'
+    needs: [verify-updater]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install DMG inspection tool
+        if: ${{ github.repository == 'ilgiova237/homebrew-kittytune' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y 7zip
+      - name: Refresh only the verified package recipe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python tools/sync_catalog.py --package scoop --assets-dir "$RUNNER_TEMP/assets" --report "$RUNNER_TEMP/maintenance.json" --write
+      - name: Commit only an actual recipe update
+        run: |
+          git add -- bucket/kittytune.json
+          if ! git diff --cached --quiet; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m 'Update KittyTune from verified upstream release'
+            git push origin HEAD:main
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: maintenance-report
+          path: ${{ runner.temp }}/maintenance.json
+          if-no-files-found: ignore
+  install:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Install, launch and remove using the public Scoop bucket
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:SCOOP = Join-Path $env:RUNNER_TEMP 'scoop'
+          $installer = Join-Path $env:RUNNER_TEMP 'install-scoop.ps1'
+          Invoke-WebRequest https://get.scoop.sh -OutFile $installer
+          & $installer -RunAsAdmin
+          $cli = Join-Path $env:SCOOP 'shims/scoop.ps1'
+          & $cli bucket add kittytune https://github.com/ilgiova237/scoop-kittytune
+          if ($LASTEXITCODE -ne 0) { throw 'Bucket registration failed' }
+          & $cli install kittytune/kittytune
+          if ($LASTEXITCODE -ne 0) { throw 'Installation failed' }
+          $app = Join-Path $env:SCOOP 'apps/kittytune/current'
+          if ((Get-Content (Join-Path $app 'kittytune-package-manager') -Raw) -ne 'scoop') { throw 'Ownership marker missing' }
+          $process = Start-Process (Join-Path $app 'KittyTune.exe') -PassThru -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'kittytune.stdout.log') -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'kittytune.stderr.log')
+          Start-Sleep -Seconds 10
+          if ($process.HasExited) { throw 'KittyTune exited during the launch check' }
+          Stop-Process -Id $process.Id -Force
+          & $cli uninstall kittytune
+          if ($LASTEXITCODE -ne 0) { throw 'Removal failed' }
+          if (Test-Path $app) { throw 'Scoop installation remains after removal' }
